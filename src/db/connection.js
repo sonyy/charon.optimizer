@@ -240,8 +240,8 @@ export function initDb() {
   //     trailing_tight_from_percent=9999 keep SL/TP/trail exactly at their
   //     configured percentages (dynamic ATR and tight-after-X were both
   //     causing exits to fire at the wrong levels)
-  //   - dry_run_slippage_percent=1: exit haircut so dry-run PnL isn't
-  //     optimistic vs live execution
+  //   - dry_run_slippage_percent=2: exit haircut (slippage + tx fee + fill
+  //     latency lumped) so dry-run PnL isn't optimistic vs live execution
   //   - position_check_concurrency=35: keeps SL pass latency low so exits
   //     trigger near the configured level, not far past it
   const defaults = {
@@ -282,7 +282,7 @@ export function initDb() {
     use_dynamic_sl: '0',
     trailing_floor_percent: '0',
     trailing_tight_from_percent: '9999',
-    dry_run_slippage_percent: '1',
+    dry_run_slippage_percent: '2',
     position_check_concurrency: '35',
     // Optimizer-managed knobs — start from the proven 3-route blacklist
     // instead of a blank slate so fresh installs aren't net-losing initially
