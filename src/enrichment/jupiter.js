@@ -229,15 +229,15 @@ async function fetchSolUsdPriceCached() {
   return price;
 }
 
-// Fixed 1000-token reference amount ignores price impact for large sizes —
-// upgrade to position-sized quotes when size_sol > 1.
-async function fetchTokenSpotViaQuote(mint) {
+// DECIMALS-FIX (2026-08-03): hardcoded 1e9 = 1000 tokens only for 6-dec; 9-dec
+// tokens got price 1000x too low → phantom -99.9% SL exits (CATE/DIVVY).
+async function fetchTokenSpotViaQuote(mint, decimals = 6) {
   if (quoteBackoffActive()) return null;
   try {
     const url = new URL('https://lite-api.jup.ag/swap/v1/quote');
     url.searchParams.set('inputMint', mint);
     url.searchParams.set('outputMint', WSOL_MINT);
-    url.searchParams.set('amount', '1000000000');
+    url.searchParams.set('amount', String(1000 * 10 ** decimals));
     url.searchParams.set('slippageBps', '100');
     const [solUsd, quoteRes] = await Promise.all([
       fetchSolUsdPriceCached(),

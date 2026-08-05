@@ -50,6 +50,11 @@ export async function handleCallback(query) {
     return editMenuMessage(query, filtersText(), filtersKeyboard());
   }
   if (data === 'menu:filters') return editMenuMessage(query, filtersText(), filtersKeyboard());
+  if (data === 'menu:config') {
+    const { configFileText } = await import('./menus.js');
+    const { bot } = await import('./bot.js');
+    return bot.sendDocument(chatId, Buffer.from(configFileText(), 'utf8'), {}, { filename: 'charon-config.txt', contentType: 'text/plain' });
+  }
   if (data === 'menu:strategy') return editMenuMessage(query, strategyMenuText(), strategyKeyboard());
   if (data === 'menu:wallets') return editMenuMessage(query, walletsText(), navKeyboard());
   if (data === 'menu:positions') return editMenuMessage(query, positionsText(), navKeyboard());

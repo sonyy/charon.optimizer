@@ -169,6 +169,15 @@ export function initDb() {
       lesson TEXT NOT NULL,
       evidence_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS optimizer_actions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at_ms INTEGER NOT NULL,
+      knob TEXT NOT NULL,
+      before_value TEXT,
+      after_value TEXT,
+      reason TEXT,
+      window_json TEXT
+    );
     CREATE TABLE IF NOT EXISTS strategies (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -199,6 +208,19 @@ export function initDb() {
     CREATE INDEX IF NOT EXISTS idx_decision_logs_mint ON decision_logs(selected_mint);
     CREATE INDEX IF NOT EXISTS idx_signal_events_mint ON signal_events(mint);
     CREATE INDEX IF NOT EXISTS idx_learning_lessons_status ON learning_lessons(status, created_at_ms);
+    CREATE TABLE IF NOT EXISTS decision_cache (
+      mint TEXT NOT NULL,
+      verdict TEXT NOT NULL,
+      confidence REAL,
+      reason TEXT,
+      route TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      mcap_snapshot REAL,
+      holders_snapshot INTEGER,
+      liq_snapshot REAL,
+      UNIQUE(mint, route)
+    );
   `);
   ensureColumn('candidates', 'signal_key', 'TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_signal_key ON candidates(signal_key) WHERE signal_key IS NOT NULL');
@@ -210,25 +232,38 @@ export function initDb() {
   ensureColumn('dry_run_positions', 'partial_tp_done', 'INTEGER DEFAULT 0');
   ensureColumn('decision_logs', 'strategy_id', 'TEXT');
 
+  // Tuned defaults that made the bot net-profitable — do not "clean up"
+  // without reading git log / optimizer_actions:
+  //   - disabled_sources: 3-route blacklist (dual_source, fee_trending,
+  //     graduated_trending) removes ~80% of historical losses
+  //   - use_dynamic_sl=0 + trailing_floor_percent=0 +
+  //     trailing_tight_from_percent=9999 keep SL/TP/trail exactly at their
+  //     configured percentages (dynamic ATR and tight-after-X were both
+  //     causing exits to fire at the wrong levels)
+  //   - dry_run_slippage_percent=1: exit haircut so dry-run PnL isn't
+  //     optimistic vs live execution
+  //   - position_check_concurrency=35: keeps SL pass latency low so exits
+  //     trigger near the configured level, not far past it
   const defaults = {
     agent_enabled: 'true',
     trading_mode: process.env.TRADING_MODE || 'dry_run',
     llm_candidate_pick_count: process.env.LLM_CANDIDATE_PICK_COUNT || '10',
     llm_candidate_max_age_ms: process.env.LLM_CANDIDATE_MAX_AGE_MS || String(10 * 60 * 1000),
-    llm_min_confidence: '75',
-    sideways_timeout_minutes: '0',
-    max_open_positions: process.env.MAX_OPEN_POSITIONS || '3',
+    llm_min_confidence: '0',
+    sideways_timeout_minutes: '10',
+    max_open_positions: process.env.MAX_OPEN_POSITIONS || '50',
     dry_run_buy_sol: '0.1',
-    default_tp_percent: '50',
-    default_sl_percent: '-25',
+    default_tp_percent: '75',
+    default_sl_percent: '-20',
     default_trailing_enabled: 'true',
-    default_trailing_percent: '20',
-    min_fee_claim_sol: process.env.MIN_FEE_CLAIM_SOL || '2',
-    min_mcap_usd: process.env.MIN_MCAP_USD || '25000',
-    min_holders: process.env.MIN_HOLDERS || '30',
+    default_trailing_percent: '10',
+    min_fee_claim_sol: process.env.MIN_FEE_CLAIM_SOL || '0',
+    min_mcap_usd: process.env.MIN_MCAP_USD || '0',
+    min_holders: process.env.MIN_HOLDERS || '100',
     max_mcap_usd: '0',
     min_gmgn_total_fee_sol: '0',
     min_graduated_volume_usd: '0',
+    max_top10_holder_percent: '100',
     max_top20_holder_percent: '100',
     min_saved_wallet_holders: '0',
     gmgn_request_delay_ms: process.env.GMGN_REQUEST_DELAY_MS || '2500',
@@ -239,10 +274,24 @@ export function initDb() {
     trending_interval: process.env.TRENDING_INTERVAL || '5m',
     trending_limit: process.env.TRENDING_LIMIT || '100',
     trending_order_by: process.env.TRENDING_ORDER_BY || 'volume',
-    trending_min_volume_usd: process.env.TRENDING_MIN_VOLUME_USD || '0',
+    trending_min_volume_usd: process.env.TRENDING_MIN_VOLUME_USD || '5000',
     trending_min_swaps: process.env.TRENDING_MIN_SWAPS || '0',
     trending_max_rug_ratio: process.env.TRENDING_MAX_RUG_RATIO || '0.3',
     trending_max_bundler_rate: process.env.TRENDING_MAX_BUNDLER_RATE || '0.5',
+    // Exit-accuracy knobs
+    use_dynamic_sl: '0',
+    trailing_floor_percent: '0',
+    trailing_tight_from_percent: '9999',
+    dry_run_slippage_percent: '1',
+    position_check_concurrency: '35',
+    // Optimizer-managed knobs — start from the proven 3-route blacklist
+    // instead of a blank slate so fresh installs aren't net-losing initially
+    optimizer_window_minutes: '90',
+    optimizer_disabled_sources: 'dual_source,fee_trending,graduated_trending',
+    atr_sl_floor_percent: '-13',
+    rug_guard_drop_pct: '100',
+    require_sol_supertrend: 'false',
+    max_jup_bundler_ath_pct: '100',
   };
   const insert = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [key, value] of Object.entries(defaults)) insert.run(key, value);
@@ -251,7 +300,7 @@ export function initDb() {
   const stratInsert = db.prepare('INSERT OR IGNORE INTO strategies (id, name, enabled, config_json, created_at_ms) VALUES (?, ?, ?, ?, ?)');
   const ts = Date.now();
 
-  stratInsert.run('sniper', 'Sniper', 1, JSON.stringify({
+  stratInsert.run('sniper', 'Sniper', 0, JSON.stringify({
     entry_mode: 'immediate',
     min_source_count: 1,
     require_fee_claim: false,
@@ -348,36 +397,45 @@ export function initDb() {
     llm_min_confidence: 70,
   }), ts);
 
-  stratInsert.run('degen', 'Degen', 0, JSON.stringify({
+  stratInsert.run('degen', 'Degen', 1, JSON.stringify({
     entry_mode: 'immediate',
     min_source_count: 1,
     require_fee_claim: false,
-    token_age_max_ms: 3600000,
-    min_mcap_usd: 25000,
-    max_mcap_usd: 100000,
+    token_age_max_ms: 0,
+    min_mcap_usd: 0,
+    max_mcap_usd: 0,
     min_fee_claim_sol: 0,
     min_gmgn_total_fee_sol: 0,
-    min_holders: 30,
+    min_holders: 100,
     max_top20_holder_percent: 100,
+    max_top10_holder_percent: 100,
     min_saved_wallet_holders: 0,
     max_ath_distance_pct: 0,
     min_graduated_volume_usd: 0,
-    trending_min_volume_usd: 0,
+    trending_min_volume_usd: 5000,
     trending_min_swaps: 0,
-    trending_max_rug_ratio: 0.5,
-    trending_max_bundler_rate: 0.7,
-    position_size_sol: 0.05,
-    max_open_positions: 5,
-    tp_percent: 30,
-    sl_percent: -15,
+    trending_max_rug_ratio: 0.3,
+    trending_max_bundler_rate: 0.5,
+    position_size_sol: 0.1,
+    max_open_positions: 50,
+    tp_percent: 10,
+    sl_percent: -20,
     trailing_enabled: true,
-    trailing_percent: 10,
+    trailing_percent: 5,
+    trailing_activate_percent: 10,
     partial_tp: false,
     partial_tp_at_percent: 0,
     partial_tp_sell_percent: 0,
-    max_hold_ms: 0,
+    max_hold_ms: 1800000,
     use_llm: false,
     llm_min_confidence: 0,
+    min_liquidity_usd: 0,
+    min_organic_score: 0,
+    skip_bonding_band_min: 0,
+    skip_bonding_band_max: 0,
+    rug_guard_drop_pct: 100,
+    max_jup_bundler_ath_pct: 100,
+    require_sol_supertrend: false,
   }), ts);
 }
 

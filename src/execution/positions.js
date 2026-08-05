@@ -3,8 +3,7 @@ import { numSetting, boolSetting, strategyById, slippageAdjustedMcap } from '../
 import { db } from '../db/connection.js';
 import { firstPositiveNumber, marketCapFromGmgn, tokenPriceFromGmgn, computeAtrPercent, dynamicStopLossPercent } from '../utils.js';
 import { fetchGmgnTokenInfo } from '../enrichment/gmgn.js';
-import { fetchJupiterAsset, fetchJupiterHolders, fetchJupiterChartContext, fetchJupiterWalletPnl, fetchTokenSpotViaQuote } from '../enrichment/jupiter.js';
-import { liveWalletPubkey } from '../liveExecutor.js';
+import { fetchJupiterAsset, fetchJupiterHolders, fetchJupiterChartContext, fetchTokenSpotViaQuote } from '../enrichment/jupiter.js';
 import { fetchSavedWalletExposure } from '../enrichment/wallets.js';
 import { filterCandidate } from '../pipeline/candidateBuilder.js';
 import { openPositions } from '../db/positions.js';
@@ -123,16 +122,15 @@ export async function refreshCandidateForExecution(row) {
 }
 
 const sellInProgress = new Set();
+const atrSlCache = new Map();
 
-export async function refreshPosition(position, { autoExit = true, jupiterPnl = null } = {}) {
+export async function refreshPosition(position, { autoExit = true } = {}) {
   // Bug2 fix (2026-06-19): bypass 20s cache for live monitoring — flash crash detection requires fresh data
-  // Quote-first (2026-07-24): dry_run exit decisions use executable Jupiter quote (live pool
-  // reserves) as primary price — datapi mark is stale by design. Mark = fallback on 429/backoff.
-  const useQuote = position.execution_mode !== 'live' && numSetting('exit_quote_enabled', 1);
-  const [asset, qp] = await Promise.all([
-    fetchJupiterAsset(position.mint, { useCache: false, ttlMs: 3000 }),
-    useQuote ? fetchTokenSpotViaQuote(position.mint) : Promise.resolve(null),
-  ]);
+  // PARITY FIX (2026-08-03): quote used for BOTH modes — dry-run and live exit decisions
+  // must read the same executable quote price, or backtest results deceive live behavior.
+  const useQuote = numSetting('exit_quote_enabled', 1) === 1;
+  const asset = await fetchJupiterAsset(position.mint, { useCache: false, ttlMs: 3000 });
+  const qp = useQuote ? await fetchTokenSpotViaQuote(position.mint, asset?.decimals) : null;
   const quotePrice = (Number.isFinite(qp) && qp > 0) ? qp : null;
   const quoteMcap = quotePrice && Number(position.entry_price) > 0
     ? Number(position.entry_mcap) * (quotePrice / Number(position.entry_price))
@@ -149,33 +147,38 @@ export async function refreshPosition(position, { autoExit = true, jupiterPnl = 
   const highWaterMcap = Math.max(Number(position.high_water_mcap || 0), Number(mcap));
   const highWaterPrice = Math.max(Number(position.high_water_price || 0), Number(price || 0));
   let pnlPercent = (Number(mcap) / Number(position.entry_mcap) - 1) * 100;
-  const markPnlPercent = pnlPercent;
   let pnlSol = Number(position.size_sol) * pnlPercent / 100;
-  if (jupiterPnl && Number.isFinite(Number(jupiterPnl.totalPnlPercentageNative))) {
-    pnlPercent = Number(jupiterPnl.totalPnlPercentageNative);
-    pnlSol = Number.isFinite(Number(jupiterPnl.totalPnlNative)) ? Number(jupiterPnl.totalPnlNative) : pnlSol;
-  }
+  // PARITY FIX (2026-08-03): removed jupiterPnl override — datapi mark price is stale by design
+  // (see Quote-first comment above). Live & dry-run now share the exact same PnL basis
+  // (executable quote → mcap ratio) so SL/TP/trail fire at identical percentages in both modes.
   // Dynamic ATR-based stop loss: fetch chart context and compute ATR% to widen/narrow the static sl_percent.
   const stratForSl = strategyById(position.strategy_id);
   const useDynamicSl = (stratForSl?.use_dynamic_sl ?? numSetting('use_dynamic_sl', 1)) ? true : false;
   let effectiveSlPercent = Number(position.sl_percent);
   let atrPercent = null;
   if (useDynamicSl) {
-    try {
-      const chart = await fetchJupiterChartContext(position.mint);
-      const windows = Array.isArray(chart?.windows) ? chart.windows : [];
-      atrPercent = computeAtrPercent(windows, numSetting('atr_period', 14));
-      effectiveSlPercent = dynamicStopLossPercent({
-        baseSlPercent: Number(position.sl_percent),
-        atrPercent,
-        multiplier: Number(stratForSl?.atr_sl_multiplier ?? numSetting('atr_sl_multiplier', 1.5)),
-        floorPercent: Number(stratForSl?.atr_sl_floor_percent ?? numSetting('atr_sl_floor_percent', -50)),
-        ceilingPercent: Number(stratForSl?.atr_sl_ceiling_percent ?? numSetting('atr_sl_ceiling_percent', -8)),
-        minAtrPercent: Number(stratForSl?.atr_sl_min_atr_percent ?? numSetting('atr_sl_min_atr_percent', 4)),
-        maxAtrPercent: Number(stratForSl?.atr_sl_max_atr_percent ?? numSetting('atr_sl_max_atr_percent', 30)),
-      });
-    } catch (err) {
-      console.log(`[atr] chart refresh failed for ${position.mint.slice(0, 8)}... ${err.message}`);
+    const cached = atrSlCache.get(position.id);
+    if (cached && now() - cached.at < numSetting('atr_sl_cache_ms', 60_000)) {
+      effectiveSlPercent = cached.effectiveSlPercent;
+      atrPercent = cached.atrPercent;
+    } else {
+      try {
+        const chart = await fetchJupiterChartContext(position.mint);
+        const windows = Array.isArray(chart?.windows) ? chart.windows : [];
+        atrPercent = computeAtrPercent(windows, numSetting('atr_period', 14));
+        effectiveSlPercent = dynamicStopLossPercent({
+          baseSlPercent: Number(position.sl_percent),
+          atrPercent,
+          multiplier: Number(stratForSl?.atr_sl_multiplier ?? numSetting('atr_sl_multiplier', 1.5)),
+          floorPercent: Number(stratForSl?.atr_sl_floor_percent ?? numSetting('atr_sl_floor_percent', Number(position.sl_percent))),
+          ceilingPercent: Number(stratForSl?.atr_sl_ceiling_percent ?? numSetting('atr_sl_ceiling_percent', -8)),
+          minAtrPercent: Number(stratForSl?.atr_sl_min_atr_percent ?? numSetting('atr_sl_min_atr_percent', 4)),
+          maxAtrPercent: Number(stratForSl?.atr_sl_max_atr_percent ?? numSetting('atr_sl_max_atr_percent', 30)),
+        });
+        atrSlCache.set(position.id, { effectiveSlPercent, atrPercent, at: now() });
+      } catch (err) {
+        console.log(`[atr] chart refresh failed for ${position.mint.slice(0, 8)}... ${err.message}`);
+      }
     }
   }
   const tpHit = pnlPercent >= Number(position.tp_percent);
@@ -344,19 +347,21 @@ export async function refreshPosition(position, { autoExit = true, jupiterPnl = 
 
 export async function monitorPositions() {
   const positions = openPositions();
-  let walletPnlData = {};
-  const pubkey = liveWalletPubkey();
-  if (pubkey && positions.some(p => p.execution_mode === 'live')) {
-    walletPnlData = await fetchJupiterWalletPnl(pubkey);
+  const concurrency = Math.max(1, numSetting('position_check_concurrency', 5));
+  const results = [];
+  let index = 0;
+  async function worker() {
+    while (index < positions.length) {
+      const position = positions[index++];
+      const result = await refreshPosition(position, { autoExit: true }).catch((err) => {
+        console.log(`[position] ${position.id} ${err.message}`);
+        return null;
+      });
+      if (result) results.push(result);
+    }
   }
-  for (const position of positions) {
-    const jupiterPnl = position.execution_mode === 'live'
-      ? (walletPnlData[position.mint]?.pnl || null)
-      : null;
-    const result = await refreshPosition(position, { autoExit: true, jupiterPnl }).catch((err) => {
-      console.log(`[position] ${position.id} ${err.message}`);
-      return null;
-    });
+  await Promise.all(Array.from({ length: Math.min(concurrency, positions.length) }, worker));
+  for (const result of results) {
     if (result?.exitReason) await sendPositionExit(result);
   }
 }

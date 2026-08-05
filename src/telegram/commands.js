@@ -39,6 +39,10 @@ export async function handleMessage(msg) {
   if (text.startsWith('/menu')) return sendMenu(chatId);
   if (text.startsWith('/positions')) return sendPositions(chatId);
   if (text.startsWith('/filters')) return bot.sendMessage(chatId, filtersText(), { parse_mode: 'HTML' });
+  if (text.startsWith('/config')) {
+    const { configFileText } = await import('./menus.js');
+    return bot.sendDocument(chatId, Buffer.from(configFileText(), 'utf8'), {}, { filename: 'charon-config.txt', contentType: 'text/plain' });
+  }
   if (text.startsWith('/strategy')) {
     const parts = text.split(/\s+/);
     const id = parts[1];
@@ -157,9 +161,13 @@ export async function sendCandidate(chatId, id) {
 }
 
 export async function sendPositions(chatId) {
+  const totalC = db.prepare("SELECT COUNT(*) AS c FROM dry_run_positions").get().c;
+  const openC = db.prepare("SELECT COUNT(*) AS c FROM dry_run_positions WHERE status = 'open'").get().c;
+  const closedC = db.prepare("SELECT COUNT(*) AS c FROM dry_run_positions WHERE status = 'closed'").get().c;
   const rows = allPositions(12);
   const text = rows.length ? rows.map(formatPosition).join('\n\n') : 'No dry-run positions yet.';
-  await bot.sendMessage(chatId, `📍 <b>Positions</b>\n\n${text}`, { parse_mode: 'HTML', disable_web_page_preview: true });
+  const footer = `\n\nTotal: ${totalC} · Open: ${openC} · Closed: ${closedC}`;
+  await bot.sendMessage(chatId, `📍 <b>Positions</b>\n\n${text}${rows.length ? footer : ''}`, { parse_mode: 'HTML', disable_web_page_preview: true });
 }
 
 export async function sendPosition(chatId, id, query = null) {
@@ -241,18 +249,20 @@ export async function toggleTrailing(chatId, id, query = null) {
 export function setupTelegram() {
   bot.setMyCommands([
     { command: 'menu', description: 'Open Charon menu' },
+    { command: 'positions', description: 'Show dry-run positions' },
+    { command: 'report', description: 'Daily report summary' },
+    { command: 'config', description: 'Show full config' },
     { command: 'strategy', description: 'Show/switch strategy' },
     { command: 'stratset', description: 'Set strategy config (stratset id key value)' },
-    { command: 'positions', description: 'Show dry-run positions' },
-    { command: 'candidate', description: 'Show candidate by mint' },
     { command: 'filters', description: 'Show filters' },
     { command: 'pnl', description: 'Show saved-wallet PnL' },
+    { command: 'candidate', description: 'Show candidate by mint' },
+    { command: 'wallets', description: 'List saved wallets' },
+    { command: 'walletadd', description: 'Save wallet for exposure/PnL' },
+    { command: 'walletremove', description: 'Remove saved wallet' },
     { command: 'learn', description: 'Run manual learning report' },
     { command: 'lessons', description: 'Show active screening lessons' },
     { command: 'setfilter', description: 'Set a filter value' },
-    { command: 'walletadd', description: 'Save wallet for exposure/PnL' },
-    { command: 'walletremove', description: 'Remove saved wallet' },
-    { command: 'wallets', description: 'List saved wallets' },
   ]).catch(err => console.log(`[telegram] commands ${err.message}`));
 
   bot.on('callback_query', query => handleCallback(query).catch(err => console.log(`[callback] ${err.message}`)));

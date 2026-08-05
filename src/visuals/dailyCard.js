@@ -1,7 +1,7 @@
 import { createCanvas } from 'canvas';
 
 const W = 800;
-const H = 600;
+const H = 820;
 const PROFIT = '#00d4aa';
 const LOSS = '#ff4757';
 const NEUTRAL = '#8a93b0';
@@ -90,6 +90,7 @@ function normalizeReport(report) {
     avgLoss: Number(report.avgLoss ?? 0),
     riskReward: Number(report.riskReward ?? 0),
     positions,
+    pnlTrend: Array.isArray(report.pnlTrend) ? report.pnlTrend.map(p => ({ ts: Number(p.ts), sol: Number(p.sol) })) : [],
     strategy: report.strategy || report.strategyId || 'sniper',
   };
 }
@@ -314,9 +315,9 @@ function drawBarChart(ctx, report) {
   if (!last20.length) return;
 
   const panelX = 32;
-  const panelY = 488;
+  const panelY = 712;
   const panelW = W - 64;
-  const panelH = 78;
+  const panelH = 62;
   ctx.fillStyle = PANEL;
   roundedRect(ctx, panelX, panelY, panelW, panelH, 10);
   ctx.fill();
@@ -377,6 +378,139 @@ function drawBarChart(ctx, report) {
   ctx.fillText(`${last20.length} trades · up green / down red`, panelX + panelW - 12, panelY + 14);
 }
 
+function fmtTime(ts) {
+  const d = new Date(ts);
+  return d.toISOString().slice(11, 16) + 'Z';
+}
+
+function drawPnlTrend(ctx, report) {
+  const series = report.pnlTrend || [];
+  if (series.length < 2) return;
+
+  const panelX = 32;
+  const panelY = 552;
+  const panelW = W - 64;
+  const panelH = 150;
+  ctx.fillStyle = PANEL;
+  roundedRect(ctx, panelX, panelY, panelW, panelH, 12);
+  ctx.fill();
+  ctx.strokeStyle = PANEL_BORDER;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '600 11px sans-serif';
+  ctx.fillStyle = LABEL;
+  ctx.fillText('ALL-TIME PNL · LAST 24H', panelX + 16, panelY + 28);
+
+  const ax = panelX + 16;
+  const ay = panelY + 42;
+  const aw = panelW - 32;
+  const ah = panelH - 70;
+
+  let min = Infinity;
+  let max = -Infinity;
+  for (const p of series) {
+    if (p.sol < min) min = p.sol;
+    if (p.sol > max) max = p.sol;
+  }
+  if (min === max) { min -= 1; max += 1; }
+  if (min > 0) min = 0;
+  if (max < 0) max = 0;
+  const range = max - min || 1;
+
+  const t0 = series[0].ts;
+  const t1 = series[series.length - 1].ts;
+  const tRange = (t1 - t0) || 1;
+
+  // downsample to ~60 points so dense activity keeps the line readable
+  const step = Math.max(1, Math.ceil(series.length / 60));
+  const pts = [];
+  for (let i = 0; i < series.length; i += step) {
+    const p = series[i];
+    pts.push({
+      x: ax + ((p.ts - t0) / tRange) * aw,
+      y: ay + ah - ((p.sol - min) / range) * ah,
+    });
+  }
+  if (pts[pts.length - 1] !== series[series.length - 1]) {
+    const p = series[series.length - 1];
+    pts.push({
+      x: ax + ((p.ts - t0) / tRange) * aw,
+      y: ay + ah - ((p.sol - min) / range) * ah,
+    });
+  }
+
+  const yZero = ay + ah - ((0 - min) / range) * ah;
+  ctx.strokeStyle = 'rgba(138, 147, 176, 0.35)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(ax, yZero);
+  ctx.lineTo(ax + aw, yZero);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const trendUp = series[series.length - 1].sol >= series[0].sol;
+  const lineColor = trendUp ? PROFIT : LOSS;
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, ay + ah);
+  for (const p of pts) ctx.lineTo(p.x, p.y);
+  ctx.lineTo(pts[pts.length - 1].x, ay + ah);
+  ctx.closePath();
+  ctx.fillStyle = trendUp ? 'rgba(0, 212, 170, 0.18)' : 'rgba(255, 71, 87, 0.18)';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.strokeStyle = lineColor;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  for (const p of [pts[0], pts[pts.length - 1]]) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = lineColor;
+    ctx.fill();
+  }
+
+  const startSol = series[0].sol;
+  const endSol = series[series.length - 1].sol;
+  const delta = endSol - startSol;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = 'bold 12px sans-serif';
+  ctx.fillStyle = startSol >= 0 ? PROFIT : LOSS;
+  ctx.fillText(fmtSol(startSol), ax, panelY + panelH - 14);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = DIM;
+  ctx.font = '600 9px sans-serif';
+  ctx.fillText(fmtTime(t0), ax, panelY + panelH - 2);
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 12px sans-serif';
+  ctx.fillStyle = endSol >= 0 ? PROFIT : LOSS;
+  ctx.fillText(fmtSol(endSol), ax + aw, panelY + panelH - 14);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = DIM;
+  ctx.font = '600 9px sans-serif';
+  ctx.fillText(fmtTime(t1), ax + aw, panelY + panelH - 2);
+
+  const deltaText = `24h ${delta >= 0 ? '+' : ''}${delta.toFixed(4)} SOL`;
+  ctx.font = 'bold 11px sans-serif';
+  const dW = ctx.measureText(deltaText).width + 16;
+  const dX = panelX + panelW - dW - 12;
+  const dY = panelY + 14;
+  ctx.fillStyle = delta >= 0 ? 'rgba(0, 212, 170, 0.15)' : 'rgba(255, 71, 87, 0.15)';
+  roundedRect(ctx, dX, dY, dW, 22, 5);
+  ctx.fill();
+  ctx.fillStyle = delta >= 0 ? PROFIT : LOSS;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(deltaText, dX + dW / 2, dY + 12);
+}
+
 function drawFooter(ctx, report) {
   ctx.font = '10px sans-serif';
   ctx.fillStyle = DIM;
@@ -412,6 +546,7 @@ export async function generateDailyCard(report) {
   drawDivider(ctx, 80);
   drawPnlHero(ctx, data);
   drawStats(ctx, data);
+  drawPnlTrend(ctx, data);
   drawBarChart(ctx, data);
   drawFooter(ctx, data);
 

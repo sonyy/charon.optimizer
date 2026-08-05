@@ -1,5 +1,5 @@
 import { now, pruneSeen } from '../utils.js';
-import { numSetting, boolSetting } from '../db/settings.js';
+import { numSetting, boolSetting, setting } from '../db/settings.js';
 import { db } from '../db/connection.js';
 import { upsertCandidate, updateCandidateStatus, recentEligibleCandidates, candidateById } from '../db/candidates.js';
 import { storeDecision, storeBatchDecision, logDecisionEvent, checkDecisionCache } from '../db/decisions.js';
@@ -26,6 +26,14 @@ setDegenHandler(maybeProcessDegenCandidate);
 setCandidateHandler(processCandidateFromSignals);
 
 export async function processCandidateFromSignals(signals) {
+  // Optimizer source blacklist — skip routes the optimizer has flagged as consistent losers
+  const disabled = (setting('optimizer_disabled_sources', '') || '')
+    .split(',').map(s => s.trim()).filter(Boolean);
+  if (disabled.length && signals?.route && disabled.includes(signals.route)) {
+    console.log(`[optimizer] source blacklisted, skipping ${signals.route} ${signals.mint?.slice(0, 8) || ''}...`);
+    return;
+  }
+
   // Skip if max positions reached — don't waste enrichment/LLM calls
   if (!canOpenMorePositions()) {
     const max = numSetting('max_open_positions', 3);

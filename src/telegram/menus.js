@@ -4,7 +4,13 @@ import { openPositionCount, tradingMode, allPositions } from '../db/positions.js
 import { savedWallets } from '../enrichment/wallets.js';
 import { gmgnStatusText } from '../enrichment/gmgn.js';
 import { formatPosition } from './format.js';
-import { ENABLE_LLM, LLM_API_KEY } from '../config.js';
+import {
+  ENABLE_LLM, LLM_API_KEY, LLM_MODEL, GMGN_ENABLED,
+  POSITION_CHECK_MS, TRENDING_POLL_MS, GRADUATED_POLL_MS, PREGRAD_POLL_MS,
+  LLM_TIMEOUT_MS, JUPITER_SLIPPAGE_BPS, PREGRAD_ENABLED, PUMPPORTAL_ENABLED,
+  PREGRAD_MIN_RSSR_SOL, PREGRAD_MAX_RSSR_SOL, PREGRAD_MAX_AGE_MS, PREGRAD_MAX_ATH_MULTIPLE,
+} from '../config.js';
+import { db } from '../db/connection.js';
 
 export function menuKeyboard() {
   return {
@@ -48,6 +54,93 @@ export function filtersText() {
     `Min trend volume: ${fmtUsd(strat.trending_min_volume_usd)} · Min swaps: ${strat.trending_min_swaps}`,
     `Max trend rug: ${fmtPct(strat.trending_max_rug_ratio * 100)} · Max bundler: ${fmtPct(strat.trending_max_bundler_rate * 100)}`,
   ].filter(Boolean).join('\n');
+}
+
+export function configFileText() {
+  const strat = activeStrategy();
+  const activeRow = allStrategies().find(s => s.name === strat.name) || {};
+  const settingsRows = db.prepare('SELECT key, value FROM settings ORDER BY key').all();
+  const openCount = openPositionCount();
+  const cfg = requireRuntimeConfig();
+
+  const fmtVal = (key, val) => {
+    if (typeof val === 'boolean') return val ? 'yes' : 'no';
+    if (typeof val === 'number') {
+      if (key.endsWith('_ms') && val > 0 && val % 60000 === 0) return `${Math.round(val / 60000)}m`;
+      if (key.endsWith('_ms') && val > 0) return `${Math.round(val / 1000)}s`;
+      if (key.endsWith('_percent') || key === 'tp_percent' || key === 'sl_percent') return `${val}%`;
+      if (key.includes('rug_ratio') || key.includes('bundler_rate')) return `${(val * 100).toFixed(1)}%`;
+      return val;
+    }
+    return val;
+  };
+
+  const stratLabels = {
+    ...strategyNumericLabels,
+    entry_mode: 'entry mode',
+    require_fee_claim: 'fee claim required',
+    trailing_enabled: 'trailing',
+    partial_tp: 'partial TP',
+    use_llm: 'LLM',
+    max_top10_holder_percent: 'max top10 holder %',
+    min_organic_score: 'min organic score',
+    min_liquidity_usd: 'min liquidity USD',
+    skip_bonding_band_min: 'skip bonding min',
+    skip_bonding_band_max: 'skip bonding max',
+    rug_guard_drop_pct: 'rug guard drop %',
+    max_jup_bundler_ath_pct: 'max jup bundler ATH %',
+    require_sol_supertrend: 'require SOL supertrend',
+    trending_enabled: 'trending source on',
+    trending_interval: 'trending interval',
+    trending_limit: 'trending limit',
+    trending_order_by: 'trending order by',
+  };
+
+  const stratEntries = Object.entries(strat).filter(([k]) => !['id', 'name', 'config_json'].includes(k));
+  const seen = new Set(stratEntries.map(([k]) => k));
+  const merged = [
+    ...stratEntries.map(([k, v]) => {
+      const label = stratLabels[k] ? ` (${stratLabels[k]})` : '';
+      return `  ${k} : ${fmtVal(k, v)}${label}`;
+    }),
+    ...settingsRows.filter(r => !seen.has(r.key)).map(r => `  ${r.key} : ${r.value}`),
+  ];
+
+  const runtimeLines = cfg.map(([k, v]) => `  ${k} : ${v}`);
+
+  const header = [
+    'CHARON FULL CONFIG',
+    '==================',
+    '',
+    `Mode : ${tradingMode()}  |  Pos : ${openCount}/${strat.max_open_positions || 'inf'}  |  Agent : ${boolSetting('agent_enabled', true) ? 'on' : 'off'}`,
+    `Active strategy : ${strat.name} (${activeRow.enabled ? 'enabled' : 'disabled'})`,
+  ].join('\n');
+
+  const runtimeBlock = [
+    'RUNTIME',
+    '-------',
+    ...runtimeLines,
+  ].join('\n');
+
+  return [header, '', ...merged, '', runtimeBlock].join('\n');
+}
+
+function requireRuntimeConfig() {
+  return [
+    ['LLM', ENABLE_LLM && LLM_API_KEY ? `on (${LLM_MODEL})` : 'off'],
+    ['GMGN', GMGN_ENABLED ? 'on' : 'off'],
+    ['Pregrad', PREGRAD_ENABLED ? `on (rssr ${PREGRAD_MIN_RSSR_SOL}-${PREGRAD_MAX_RSSR_SOL}, age ${Math.round(PREGRAD_MAX_AGE_MS / 3600000)}h, ath ${PREGRAD_MAX_ATH_MULTIPLE}x)` : 'off'],
+    ['PumpPortal', PUMPPORTAL_ENABLED ? 'on' : 'off'],
+    ['Position check', `${POSITION_CHECK_MS / 1000}s`],
+    ['Trending poll', `${TRENDING_POLL_MS / 1000}s`],
+    ['Graduated poll', `${GRADUATED_POLL_MS / 1000}s`],
+    ['Pregrad poll', `${PREGRAD_POLL_MS / 1000}s`],
+    ['Jupiter slippage', `${JUPITER_SLIPPAGE_BPS / 100}%`],
+    ['LLM timeout', `${LLM_TIMEOUT_MS / 1000}s`],
+    ['Slippage (dry-run)', `${numSetting('dry_run_slippage_percent', 2)}%`],
+    ['Dry-run buy', `${fmtSol(numSetting('dry_run_buy_sol', 0.1))} SOL`],
+    ['ATR SL floor', `${numSetting('atr_sl_floor_percent', -20)}%`],
+  ];
 }
 
 export const numericFilterLabels = {

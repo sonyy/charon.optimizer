@@ -1,4 +1,4 @@
-# Kaiser.Charon
+# Charon.Optimizer
 
 This is my working fork of [Charon](https://github.com/yunus-0x/charon) by [@yunus-0x](https://github.com/yunus-0x). All credit for the original idea and codebase goes to him — I just kept changing things while running it, and at some point the diff got big enough that it needed its own home.
 
@@ -6,14 +6,17 @@ Charon is a Telegram bot that screens Solana pump.fun tokens, runs them through 
 
 ## What changed in this fork
 
+- **Optimizer module** — the differentiator. Autonomous, data-driven tuning: it measures per-source win rate / avg PnL on closed positions and blacklists consistent losers (`optimizer_disabled_sources`), plus tunes exit knobs (SL floor, check concurrency). The 3-route blacklist it produced (`dual_source`, `fee_trending`, `graduated_trending`) removed ~80% of historical losses and flipped the bot from net-losing to net-profitable. Managed in `src/optimizer/`, audited in `optimizer_actions`, protected by a manual revert so the profit engine (`pumpfun_pregrad`) can't be killed by short-window overfitting.
+- **Exit-accuracy knobs** — `use_dynamic_sl=0`, `trailing_floor_percent=0`, `trailing_tight_from_percent=9999` make SL/TP/trail fire exactly at their configured percentages.
+- **PARITY FIX** — exit decisions in `dry_run` and `live` read the same executable Jupiter quote (removed the stale datapi-mark PnL override), so paper results match what live would do.
+- **Dry-run slippage** — `dry_run_slippage_percent=1` applies an exit haircut so paper PnL isn't optimistic.
 - **FLOW filter** — candidates need `s1h_priceChange >= 0` and `net_buyer_ratio_5m >= 0.2` before they enter the pipeline. Cut a lot of dying-chart entries.
 - **PumpPortal WebSocket source** — real-time graduated-token stream instead of polling. Also feeds the pre-graduation scanner.
 - **Pre-grad scanner** — optional module that watches tokens before they hit the bonding curve cap.
 - **GMGN signed auth** — enrichment calls use Ed25519-signed requests against GMGN's API for holder counts, fees, and socials.
 - **Trailing TP guard** — trailing take-profit no longer triggers on underwater positions. It used to "lock in profits" at a loss. Fixed.
-- **Tightened exit logic** — trailing stop narrows once a position clears a peak threshold, with a profit floor after arming. Reduces giving back runners.
 - **Quote-first dry-run exits** — paper exits price off executable Jupiter quotes instead of stale mark data, so dry-run numbers track reality more closely.
-- **Telegram reports + visual cards** — daily PnL reports and rendered entry/exit cards.
+- **Telegram reports + visual cards** — daily PnL reports (including 24h trend) and rendered entry/exit cards.
 - **Backtest tooling** — scripts that run filter candidates against local trade history so changes get measured before they get deployed.
 - **Live execution hardening** — realized PnL tracking, sell guards, Jupiter Ultra routing.
 
@@ -42,6 +45,10 @@ cp .env.example .env
 npm run check   # syntax check before first boot
 npm start
 ```
+
+Fresh installs boot with the tuned `charon.optimizer` defaults baked into
+`src/db/connection.js` (settings seed + active `degen` strategy), so the bot
+starts on the proven config instead of a blank slate.
 
 The SQLite database is created automatically at `DB_PATH` on first run. Nothing else to provision.
 
