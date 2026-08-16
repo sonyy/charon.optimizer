@@ -79,7 +79,7 @@ export function recentEligibleCandidates(limit = 10) {
   const BLOCKED_ROUTES = ['dual_source', 'fee_graduated_trending', 'pumpfun_pregrad', 'graduated_trending'];
   const blockedClause = BLOCKED_ROUTES.map(r => `signal_key NOT LIKE '${r}:%'`).join(' AND ');
   const rows = db.prepare(`
-    SELECT c.*
+    SELECT c.id, c.mint, c.status, c.created_at_ms, c.signal_key, c.candidate_json
     FROM candidates c
     INNER JOIN (
       SELECT mint, MAX(id) as max_id

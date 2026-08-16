@@ -15,12 +15,16 @@ export async function buildDailyReport() {
     const startWIBmidnight = todayWIBStart - wibOffset; // convert back to UTC ms
 
     const closed = db.prepare(`
-      SELECT * FROM dry_run_positions
+      SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_sol, pnl_percent
+      FROM dry_run_positions
       WHERE status = 'closed' AND closed_at_ms >= ?
       ORDER BY closed_at_ms DESC
     `).all(startWIBmidnight);
 
-    const allTime = db.prepare("SELECT * FROM dry_run_positions").all();
+    const allTime = db.prepare(`
+      SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_sol, pnl_percent
+      FROM dry_run_positions
+    `).all();
     const allTimePnL = allTime.filter(p => p.status === 'closed').reduce((sum, p) => sum + (p.pnl_sol || 0), 0);
     const allTimeClosed = allTime.filter(p => p.status === 'closed');
     const allTimeOpen = allTime.filter(p => p.status === 'open');

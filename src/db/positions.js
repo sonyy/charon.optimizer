@@ -2,8 +2,16 @@ import { db } from './connection.js';
 import { now, json } from '../utils.js';
 import { numSetting, boolSetting, setting, activeStrategy, slippageAdjustedMcap } from './settings.js';
 
+const POSITION_LIGHT_COLUMNS = `
+  id, candidate_id, mint, symbol, status, opened_at_ms, closed_at_ms, size_sol,
+  entry_price, entry_mcap, token_amount_est, high_water_price, high_water_mcap,
+  tp_percent, sl_percent, trailing_enabled, trailing_percent, trailing_armed,
+  exit_price, exit_mcap, exit_reason, pnl_percent, pnl_sol, llm_decision_id,
+  execution_mode, entry_signature, exit_signature, token_amount_raw, strategy_id, partial_tp_done
+`;
+
 export function openPositions() {
-  return db.prepare('SELECT * FROM dry_run_positions WHERE status = ? ORDER BY opened_at_ms DESC').all('open');
+  return db.prepare(`SELECT ${POSITION_LIGHT_COLUMNS} FROM dry_run_positions WHERE status = ? ORDER BY opened_at_ms DESC`).all('open');
 }
 
 export function openPositionCount() {
@@ -30,7 +38,7 @@ export function tradingMode() {
 }
 
 export function allPositions(limit = 10) {
-  return db.prepare('SELECT * FROM dry_run_positions ORDER BY id DESC LIMIT ?').all(limit);
+  return db.prepare(`SELECT ${POSITION_LIGHT_COLUMNS} FROM dry_run_positions ORDER BY id DESC LIMIT ?`).all(limit);
 }
 
 export function createDryRunPosition(candidateId, candidate, decision, reason = 'llm_buy') {

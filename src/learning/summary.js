@@ -8,7 +8,13 @@ export function positionSnapshotCandidate(position) {
 export function summarizeLearningWindow(windowMs) {
   const cutoff = now() - windowMs;
   const positions = db.prepare(`
-    SELECT *
+    SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_percent, pnl_sol,
+           exit_reason, entry_mcap, exit_mcap,
+           COALESCE(
+             json_extract(snapshot_json, '$.candidate.signals.route'),
+             json_extract(snapshot_json, '$.candidate.signals.label'),
+             'unknown'
+           ) AS route
     FROM dry_run_positions
     WHERE opened_at_ms >= ?
       AND COALESCE(execution_mode, 'dry_run') = 'dry_run'
@@ -21,8 +27,7 @@ export function summarizeLearningWindow(windowMs) {
   const totalPnlSol = closed.reduce((sum, position) => sum + Number(position.pnl_sol || 0), 0);
   const byRoute = new Map();
   for (const position of closed) {
-    const candidate = positionSnapshotCandidate(position);
-    const route = candidate.signals?.route || candidate.signals?.label || 'unknown';
+    const route = position.route || 'unknown';
     const row = byRoute.get(route) || { route, count: 0, wins: 0, losses: 0, pnlPercent: 0, pnlSol: 0 };
     row.count += 1;
     row.wins += Number(position.pnl_percent || 0) > 0 ? 1 : 0;
@@ -51,7 +56,7 @@ export function summarizeLearningWindow(windowMs) {
     exitReason: position.exit_reason,
     entryMcap: position.entry_mcap,
     exitMcap: position.exit_mcap,
-    route: positionSnapshotCandidate(position).signals?.route || 'unknown',
+    route: position.route || 'unknown',
   }));
   const worst = [...closed].sort((a, b) => Number(a.pnl_percent || 0) - Number(b.pnl_percent || 0)).slice(0, 5).map(position => ({
     mint: position.mint,
@@ -60,7 +65,7 @@ export function summarizeLearningWindow(windowMs) {
     exitReason: position.exit_reason,
     entryMcap: position.entry_mcap,
     exitMcap: position.exit_mcap,
-    route: positionSnapshotCandidate(position).signals?.route || 'unknown',
+    route: position.route || 'unknown',
   }));
   return {
     windowMs,
