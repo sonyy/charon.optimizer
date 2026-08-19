@@ -31,10 +31,10 @@ export const KNOBS = {
 // impact. Only the highest-priority applicable rule fires per cycle.
 // All rules require minimum sample sizes to avoid overfitting noise.
 
-export const MIN_TOTAL_SAMPLE = 20; // min closed positions in window to act at all
-const MIN_SL_SAMPLE = 10;         // min SL exits to act on SL gap
-const MIN_SOURCE_SAMPLE = 10;     // min per-source sample to blacklist/tune source
-const MIN_MAXHOLD_SAMPLE = 8;     // min MAX_HOLD exits to act on bleed
+export const MIN_TOTAL_SAMPLE = 5;  // min closed positions in window to act (lowered from 20 — 90-min windows rarely hit 20)
+const MIN_SL_SAMPLE = 5;           // min SL exits to act on SL gap
+const MIN_SOURCE_SAMPLE = 5;       // min per-source sample to blacklist/tune source
+const MIN_MAXHOLD_SAMPLE = 4;      // min MAX_HOLD exits to act on bleed
 
 function cooldownActive(knob, cooldownMin) {
   const last = Number(setting(`optimizer_last_${knob}`, '0'));
@@ -54,17 +54,29 @@ export function evaluateRules(metrics, opts = {}) {
     .split(',').map(x => x.trim()).filter(Boolean);
 
   // RULE 0 (watchdog) — Self-review: unblock sources that are net positive over
-  // 24h. Prevents a short-window mistake from standing (2026-08-03: pumpfun_pregrad
-  // +204 pts / 77 pos was blocked on a 90-min drawdown).
+  // 24h OR have a proven all-time track record. Prevents a short-window mistake
+  // from standing permanently (2026-08-03: pumpfun_pregrad +204 pts / 77 pos was
+  // blocked on a 90-min drawdown; 2026-08-19: +5194 pts / 1571 pos killed by 24h drawdown).
   for (const src of disabledSources) {
     if (manuallyBlocked.includes(src)) continue;
     const long = metrics.bySourceLong?.[src];
-    if (!long || long.count < MIN_SOURCE_SAMPLE) continue;
-    if (long.avgPnl > 1) {
+    const allTime = metrics.bySourceAllTime?.[src];
+
+    // Unblock if 24h is profitable
+    if (long && long.count >= MIN_SOURCE_SAMPLE && long.avgPnl > 1) {
       const next = disabledSources.filter(s => s !== src).join(',');
       return {
         action: { knob: 'disabled_sources', value: next },
         reason: `watchdog: "${src}" net +${long.avgPnl.toFixed(1)}% over 24h (n=${long.count}) — blacklist was a short-window mistake, unblocking`,
+      };
+    }
+
+    // Unblock if all-time track record is strong (100+ trades, positive avg)
+    if (allTime && allTime.count >= 100 && allTime.avgPnl > 2) {
+      const next = disabledSources.filter(s => s !== src).join(',');
+      return {
+        action: { knob: 'disabled_sources', value: next },
+        reason: `watchdog: "${src}" all-time +${allTime.avgPnl.toFixed(1)}% avg (n=${allTime.count}) — proven profit engine, unblocking despite 24h drawdown`,
       };
     }
   }
@@ -80,10 +92,16 @@ export function evaluateRules(metrics, opts = {}) {
   // negative over the trailing 24h — prevents a short-window drawdown from killing a
   // profitable engine (pumpfun_pregrad was wrongly blacklisted at 90-min WR 21% while
   // +204 pts / 77 pos over prior 9h).
+  // All-time guard (2026-08-19): never blacklist a source with 100+ all-time trades
+  // and positive avg PnL — protects proven profit engines from multi-day drawdowns.
   for (const [src, s] of Object.entries(metrics.bySource)) {
     if (s.count < MIN_SOURCE_SAMPLE) continue;
     if (disabledSources.includes(src)) continue;
     if (manuallyBlocked.includes(src)) continue;
+
+    const allTime = metrics.bySourceAllTime?.[src];
+    if (allTime && allTime.count >= 100 && allTime.avgPnl > 1) continue;
+
     const long = metrics.bySourceLong?.[src];
     if (long && long.avgPnl >= 0) continue;
     if (s.winRate < 40 && s.avgPnl < -3) {

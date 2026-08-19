@@ -23,6 +23,16 @@ export function analyzeWindow({ sinceMs }) {
     WHERE p.status = 'closed' AND p.closed_at_ms >= ?
   `).all(sinceMs - 24 * 3600 * 1000);
 
+  // All-time per-source aggregates — prevents the optimizer from permanently
+  // killing a proven profit engine on a multi-day drawdown (2026-08-19:
+  // pumpfun_pregrad +5194 pts / 1571 pos was blacklisted on a 24h drawdown).
+  const allTimeRows = db.prepare(`
+    SELECT c.signal_key, p.pnl_percent
+    FROM dry_run_positions p
+    LEFT JOIN candidates c ON c.id = p.candidate_id
+    WHERE p.status = 'closed'
+  `).all();
+
   const metrics = {
     total: rows.length,
     netPnlPct: 0,
@@ -93,6 +103,21 @@ export function analyzeWindow({ sinceMs }) {
   for (const src of Object.keys(metrics.bySourceLong)) {
     const s = metrics.bySourceLong[src];
     s.avgPnl = s.sumPnl / s.count;
+  }
+
+  metrics.bySourceAllTime = {};
+  for (const r of allTimeRows) {
+    const signalKey = r.signal_key || '';
+    const src = signalKey.includes(':') ? signalKey.slice(0, signalKey.indexOf(':')) : (signalKey || 'unknown');
+    metrics.bySourceAllTime[src] = metrics.bySourceAllTime[src] || { count: 0, sumPnl: 0, wins: 0 };
+    metrics.bySourceAllTime[src].count++;
+    metrics.bySourceAllTime[src].sumPnl += Number(r.pnl_percent) || 0;
+    if ((Number(r.pnl_percent) || 0) > 0) metrics.bySourceAllTime[src].wins++;
+  }
+  for (const src of Object.keys(metrics.bySourceAllTime)) {
+    const s = metrics.bySourceAllTime[src];
+    s.avgPnl = s.sumPnl / s.count;
+    s.winRate = (s.wins / s.count) * 100;
   }
   for (const reason of Object.keys(metrics.byExitReason)) {
     metrics.byExitReason[reason].avgPnl = metrics.byExitReason[reason].sumPnl / metrics.byExitReason[reason].count;
