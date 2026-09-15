@@ -3,7 +3,7 @@ import { numSetting, boolSetting } from '../db/settings.js';
 import { db } from '../db/connection.js';
 import { WSOL_MINT, LIVE_MIN_SOL_RESERVE_LAMPORTS } from '../config.js';
 import { escapeHtml, fmtSol } from '../format.js';
-import { executeJupiterSwap, liveWalletBalanceLamports, fetchLiveTokenBalance } from '../liveExecutor.js';
+import { executeJupiterSwap, liveWalletBalanceLamports, fetchLiveTokenBalance, bindSwapPosition } from '../liveExecutor.js';
 import { activeStrategy } from '../db/settings.js';
 import { createLivePosition, canOpenMorePositions, openPositionCount } from '../db/positions.js';
 import { intentById } from '../db/intents.js';
@@ -20,10 +20,7 @@ const ENTRY_MAX_ATTEMPTS = 3;
 export async function executeLiveBuy(selectedRow, decision, batchId, rows = [], triggerCandidateId = null) {
   const strat = activeStrategy();
   const amountLamports = Math.floor((strat.position_size_sol ?? numSetting('dry_run_buy_sol', 0.1)) * 1_000_000_000);
-  const balance = await liveWalletBalanceLamports();
-  if (balance < amountLamports + LIVE_MIN_SOL_RESERVE_LAMPORTS) {
-    throw new Error(`Insufficient SOL balance. Need ${fmtSol((amountLamports + LIVE_MIN_SOL_RESERVE_LAMPORTS) / 1_000_000_000)} SOL including reserve.`);
-  }
+  const balancePromise = liveWalletBalanceLamports();
   const candidate = selectedRow.candidate;
   let swap = null;
   let lastError = null;
@@ -33,6 +30,7 @@ export async function executeLiveBuy(selectedRow, decision, batchId, rows = [], 
         inputMint: WSOL_MINT,
         outputMint: candidate.token.mint,
         amount: amountLamports,
+        balanceCheck: balancePromise,
       });
       if (!swap.outputAmount) {
         swap.outputAmount = await fetchLiveTokenBalance(candidate.token.mint) || swap.outputAmount;
@@ -42,11 +40,13 @@ export async function executeLiveBuy(selectedRow, decision, batchId, rows = [], 
     } catch (err) {
       lastError = err;
       console.log(`[executeLiveBuy] attempt ${attempt}/${ENTRY_MAX_ATTEMPTS} failed for ${candidate.token.mint.slice(0, 8)}... ${err.message}`);
+      if (err.message.includes('Insufficient SOL')) break;
       if (attempt < ENTRY_MAX_ATTEMPTS) {
         await new Promise(r => setTimeout(r, 1500 * attempt));
       }
     }
   }
+  const balance = await balancePromise.catch(() => null);
   if (!swap) {
     // Record the failed attempt as a closed position so the failure is auditable.
     const failedSwap = { signature: null, outputAmount: null, error: lastError?.message || 'unknown' };
@@ -84,6 +84,9 @@ export async function executeLiveBuy(selectedRow, decision, batchId, rows = [], 
     throw lastError || new Error('Live buy failed without exception');
   }
   const { id: positionId, isNew } = createLivePosition(selectedRow.id, candidate, decision, swap, `live_batch_${batchId}`);
+  if (swap.mode === 'direct') {
+    bindSwapPosition(swap.signature, { kind: 'buy', positionId, mint: candidate.token.mint, expectedAmount: swap.outputAmount });
+  }
   logDecisionEvent({
     batchId,
     triggerCandidateId,
@@ -98,14 +101,22 @@ export async function executeLiveBuy(selectedRow, decision, batchId, rows = [], 
   if (isNew) await sendPositionOpen(positionId);
 }
 
-export async function executeLiveSell(position, reason) {
+export async function executeLiveSell(position, reason, opts = {}) {
   const amount = position.token_amount_raw || position.token_amount_est;
   if (!amount || Number(amount) <= 0) throw new Error('Live position has no token amount to sell.');
-  return executeJupiterSwap({
+  const swap = await executeJupiterSwap({
     inputMint: position.mint,
     outputMint: WSOL_MINT,
     amount,
   });
+  if (swap.mode === 'direct') {
+    bindSwapPosition(swap.signature, {
+      kind: 'sell',
+      positionId: position.id,
+      adjustRawOnFail: opts.adjustRawOnFail || null,
+    });
+  }
+  return swap;
 }
 
 export async function executeConfirmedIntent(chatId, intentId) {
@@ -115,6 +126,7 @@ export async function executeConfirmedIntent(chatId, intentId) {
     return bot.sendMessage(chatId, `Max open positions reached (${openPositionCount()}/${numSetting('max_open_positions', 3)}).`);
   }
   const { decision } = intent.payload;
+  const balancePromise = liveWalletBalanceLamports();
   try {
     const freshRow = await refreshCandidateForExecution({
       id: intent.candidate_id,
@@ -132,7 +144,7 @@ export async function executeConfirmedIntent(chatId, intentId) {
     }
     const strat = activeStrategy();
     const amountLamports = Math.floor((strat.position_size_sol ?? numSetting('dry_run_buy_sol', 0.1)) * 1_000_000_000);
-    const balance = await liveWalletBalanceLamports();
+    const balance = await balancePromise;
     if (balance < amountLamports + LIVE_MIN_SOL_RESERVE_LAMPORTS) {
       db.prepare('UPDATE trade_intents SET status = ?, updated_at_ms = ? WHERE id = ?').run('rejected_insufficient_balance', now(), intentId);
       return bot.sendMessage(chatId, `Insufficient SOL balance. Need ${fmtSol((amountLamports + LIVE_MIN_SOL_RESERVE_LAMPORTS) / 1_000_000_000)} SOL.`, { parse_mode: 'HTML' });
@@ -141,11 +153,15 @@ export async function executeConfirmedIntent(chatId, intentId) {
       inputMint: WSOL_MINT,
       outputMint: freshRow.candidate.token.mint,
       amount: amountLamports,
+      balanceCheck: balancePromise,
     });
     if (!swap.outputAmount) {
       swap.outputAmount = await fetchLiveTokenBalance(freshRow.candidate.token.mint) || swap.outputAmount;
     }
     const { id: positionId, isNew } = createLivePosition(intent.candidate_id, freshRow.candidate, decision, swap, `confirmed_intent_${intentId}`);
+    if (swap.mode === 'direct') {
+      bindSwapPosition(swap.signature, { kind: 'buy', positionId, mint: freshRow.candidate.token.mint, expectedAmount: swap.outputAmount });
+    }
     db.prepare('UPDATE trade_intents SET status = ?, updated_at_ms = ? WHERE id = ?').run('executed_live', now(), intentId);
     logDecisionEvent({
       batchId: null,

@@ -292,6 +292,10 @@ export function initDb() {
     rug_guard_drop_pct: '100',
     require_sol_supertrend: 'false',
     max_jup_bundler_ath_pct: '100',
+    dry_run_wallet_initial_sol: '1',
+    dry_run_wallet_balance_sol: '1',
+    dry_run_wallet_epoch_ms: '0',
+    dry_run_wallet_skip_count: '0',
   };
   const insert = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [key, value] of Object.entries(defaults)) insert.run(key, value);

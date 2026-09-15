@@ -1,6 +1,7 @@
 import { db } from './connection.js';
 import { now, json } from '../utils.js';
 import { numSetting, boolSetting, setting, activeStrategy, slippageAdjustedMcap } from './settings.js';
+import { tryDebit, incrementSkip, walletBalance } from './wallet.js';
 
 const POSITION_LIGHT_COLUMNS = `
   id, candidate_id, mint, symbol, status, opened_at_ms, closed_at_ms, size_sol,
@@ -91,6 +92,14 @@ export function createDryRunPosition(candidateId, candidate, decision, reason = 
     if (pastWin) {
       console.log(`[positions] blocked re-entry ${candidate.token.symbol} (${candidate.token.mint.slice(0, 8)}) — past WIN exists`);
       return { id: pastWin.id, isNew: false, blockedBy: 'past_win', pastWinPnlSol: pastWin.pnl_sol, pastWinClosedAtMs: pastWin.closed_at_ms };
+    }
+
+    // Wallet debit gate — must happen AFTER all dedup checks so dedup-rejects
+    // never debit. Wrapped in the same transaction so a rollback undoes the debit.
+    if (!tryDebit(sizeSol)) {
+      incrementSkip();
+      console.log(`[wallet] skip entry ${candidate.token.mint.slice(0, 8)}... — insufficient balance (have ${walletBalance()}, need ${sizeSol})`);
+      return { skipped: true, reason: 'insufficient_balance', sizeSol };
     }
 
     const result = db.prepare(`

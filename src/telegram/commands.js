@@ -7,6 +7,7 @@ import { allPositions } from '../db/positions.js';
 import { numSetting, boolSetting, setSetting, activeStrategy, setActiveStrategy, strategyById, updateStrategyConfig } from '../db/settings.js';
 import { candidateById, latestCandidateByMint, updateCandidateStatus } from '../db/candidates.js';
 import { storeDecision, logDecisionEvent } from '../db/decisions.js';
+import { walletSummary, resetWallet } from '../db/wallet.js';
 import {
   menuKeyboard,
   filtersText,
@@ -27,6 +28,7 @@ import { candidateSummary, formatPosition } from './format.js';
 import { refreshPosition } from '../execution/positions.js';
 import { executeLiveSell } from '../execution/router.js';
 import { handleCallback, editMenuMessage } from './callbacks.js';
+import { credit as creditWallet } from '../db/wallet.js';
 import { consumeNumericFilterInput } from './input.js';
 import { runLearning, sendLessons } from '../learning/commands.js';
 import { fetchWalletPnl } from '../enrichment/wallets.js';
@@ -111,6 +113,8 @@ export async function handleMessage(msg) {
     return bot.sendMessage(chatId, `Removed ${label}.`);
   }
   if (text.startsWith('/wallets')) return handleCallback({ id: 'manual', data: 'menu:wallets', message: { chat: { id: chatId } } });
+  if (text.startsWith('/walletreset')) return resetWalletCommand(chatId);
+  if (text.startsWith('/wallet')) return sendWallet(chatId);
   if (text.startsWith('/setfilter')) {
     const { key, value } = parseSetFilter(text);
     const valid = new Set([
@@ -196,18 +200,44 @@ export async function closePosition(chatId, id, reason) {
   const pnlSol = Number(row.size_sol) * pnlPercent / 100;
   let sell = null;
   if (row.execution_mode === 'live') sell = await executeLiveSell(row, reason);
-  db.prepare(`
-    UPDATE dry_run_positions
-    SET status = 'closed', closed_at_ms = ?, exit_price = ?, exit_mcap = ?, exit_reason = ?,
-        pnl_percent = ?, pnl_sol = ?, exit_signature = ?
-    WHERE id = ?
-  `).run(now(), price, mcap, reason, pnlPercent, pnlSol, sell?.signature || null, id);
-  db.prepare(`
-    INSERT INTO dry_run_trades (position_id, mint, side, at_ms, price, mcap, size_sol, token_amount_est, reason, payload_json)
-    VALUES (?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, row.mint, now(), price, mcap, row.size_sol, row.token_amount_est, reason, json({ pnlPercent, pnlSol, sell }));
+  const walletEpoch = numSetting('dry_run_wallet_epoch_ms', 0);
+  const done = db.transaction(() => {
+    const res = db.prepare(`
+      UPDATE dry_run_positions
+      SET status = 'closed', closed_at_ms = ?, exit_price = ?, exit_mcap = ?, exit_reason = ?,
+          pnl_percent = ?, pnl_sol = ?, exit_signature = ?
+      WHERE id = ? AND status = 'open'
+    `).run(now(), price, mcap, reason, pnlPercent, pnlSol, sell?.signature || null, id);
+    if (res.changes === 1 && row.execution_mode !== 'live' && walletEpoch > 0 && Number(row.opened_at_ms) >= walletEpoch) {
+      creditWallet(Number(row.size_sol) + pnlSol);
+    }
+    return res.changes;
+  })();
+  if (done === 1) {
+    db.prepare(`
+      INSERT INTO dry_run_trades (position_id, mint, side, at_ms, price, mcap, size_sol, token_amount_est, reason, payload_json)
+      VALUES (?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, row.mint, now(), price, mcap, row.size_sol, row.token_amount_est, reason, json({ pnlPercent, pnlSol, sell }));
+  }
   const label = row.execution_mode === 'live' ? 'Closed live position' : 'Closed dry-run position';
   await bot.sendMessage(chatId, `${label} #${id}: ${escapeHtml(reason)} ${fmtPct(pnlPercent)}`, { parse_mode: 'HTML' });
+}
+
+export async function sendWallet(chatId) {
+  const { initial, balance, pnl, locked, openCount, skipCount } = walletSummary();
+  const text = `💼 <b>Wallet Summary</b>` +
+    `\n\nInitial: ${initial.toFixed(4)} SOL` +
+    `\nCurrent: ${balance.toFixed(4)} SOL` +
+    `\nPnL: ${pnl >= 0 ? '+' : ''}${pnl.toFixed(4)} SOL` +
+    `\nLocked: ${locked.toFixed(4)} SOL (open positions)` +
+    `\nOpen positions: ${openCount}` +
+    `\nSkipped entries: ${skipCount}`;
+  return bot.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true });
+}
+
+export async function resetWalletCommand(chatId) {
+  await resetWallet();
+  return bot.sendMessage(chatId, '💼 Wallet reset: balance restored to initial, epoch restarted, skip counter cleared.', { parse_mode: 'HTML', disable_web_page_preview: true });
 }
 
 export async function updatePositionRule(chatId, id, field, nextValue, query = null) {
@@ -261,6 +291,8 @@ export function setupTelegram() {
     { command: 'wallets', description: 'List saved wallets' },
     { command: 'walletadd', description: 'Save wallet for exposure/PnL' },
     { command: 'walletremove', description: 'Remove saved wallet' },
+    { command: 'wallet', description: 'Show virtual dry-run wallet balance/PnL' },
+    { command: 'walletreset', description: 'Reset virtual wallet to initial balance' },
     { command: 'learn', description: 'Run manual learning report' },
     { command: 'lessons', description: 'Show active screening lessons' },
     { command: 'setfilter', description: 'Set a filter value' },

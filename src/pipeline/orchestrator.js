@@ -304,6 +304,28 @@ export async function handleApprovedBuy(selectedRow, decision, batchId, rows = [
     let positionId, isNew, pastWinPnlSol, pastWinClosedAtMs;
     try {
       const result = await createDryRunPosition(freshSelectedRow.id, freshSelectedRow.candidate, decision, `llm_batch_${batchId}`);
+      if (result.skipped) {
+        console.log(`[wallet] ${result.reason} — ${freshSelectedRow.candidate.token.symbol} (${result.sizeSol} SOL needed), skipping open card`);
+        logDecisionEvent({
+          batchId,
+          triggerCandidateId,
+          selectedRow: freshSelectedRow,
+          rows: executionRows,
+          decision,
+          mode,
+          action: 'dry_run_entry_skipped',
+          guardrails: {
+            maxOpenPositions: numSetting('max_open_positions', 3),
+            openPositions: openPositionCount(),
+          },
+          execution: {
+            reason: result.reason,
+            sizeSol: result.sizeSol,
+            skipped: true,
+          },
+        });
+        return;
+      }
       positionId = result.id;
       isNew = result.isNew;
       pastWinPnlSol = result.pastWinPnlSol;

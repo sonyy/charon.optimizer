@@ -11,6 +11,7 @@ import { updateCandidateSnapshot } from '../db/candidates.js';
 import { trending } from '../signals/trending.js';
 import { executeLiveSell } from './router.js';
 import { sendPositionExit } from '../telegram/send.js';
+import { credit } from '../db/wallet.js';
 
 export async function freshEntryMarket(mint, candidate) {
   const gmgn = await fetchGmgnTokenInfo(mint, false);
@@ -243,7 +244,7 @@ export async function refreshPosition(position, { autoExit = true } = {}) {
       try {
         const sellAmount = Math.floor(Number(position.token_amount_raw) * (strat.partial_tp_sell_percent / 100));
         if (sellAmount > 0) {
-          const sell = await executeLiveSell({ ...position, token_amount_raw: String(sellAmount) }, 'PARTIAL_TP');
+          const sell = await executeLiveSell({ ...position, token_amount_raw: String(sellAmount) }, 'PARTIAL_TP', { adjustRawOnFail: String(sellAmount) });
           const remaining = Number(position.token_amount_raw) - sellAmount;
           db.prepare('UPDATE dry_run_positions SET token_amount_raw = ? WHERE id = ?').run(String(remaining), position.id);
           db.prepare(`
@@ -311,18 +312,25 @@ export async function refreshPosition(position, { autoExit = true } = {}) {
     const dryExitMcap = quotePrice ? Number(position.entry_mcap) * (quotePrice / Number(position.entry_price)) : mcap;
     const dryPnlPercent = (Number(exitMcap) / Number(position.entry_mcap) - 1) * 100;
     const dryPnlSol = Number(position.size_sol) * dryPnlPercent / 100;
-    db.prepare(`
-      UPDATE dry_run_positions
-      SET status = 'closed', closed_at_ms = ?, exit_price = ?, exit_mcap = ?, exit_reason = ?, pnl_percent = ?, pnl_sol = ?
-      WHERE id = ?
-    `).run(now(), dryExitPrice, dryExitMcap, exitReason, dryPnlPercent, dryPnlSol, position.id);
-    db.prepare(`
-      INSERT INTO dry_run_trades (position_id, mint, side, at_ms, price, mcap, size_sol, token_amount_est, reason, payload_json)
-      VALUES (?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?)
-    `).run(position.id, position.mint, now(), dryExitPrice, dryExitMcap, position.size_sol, position.token_amount_est, exitReason, json({ pnlPercent: dryPnlPercent, pnlSol: dryPnlSol, effectiveSlPercent, atrPercent, baseSlPercent: Number(position.sl_percent), slippage_pct: numSetting('dry_run_slippage_percent', 0) }));
+    const walletEpoch = numSetting('dry_run_wallet_epoch_ms', 0);
+    const done = db.transaction(() => {
+      const res = db.prepare(`
+        UPDATE dry_run_positions SET status='closed', closed_at_ms=?, exit_price=?, exit_mcap=?, exit_reason=?, pnl_percent=?, pnl_sol=? WHERE id=? AND status='open'
+      `).run(now(), dryExitPrice, dryExitMcap, exitReason, dryPnlPercent, dryPnlSol, position.id);
+      if (res.changes === 1 && walletEpoch > 0 && Number(position.opened_at_ms) >= walletEpoch) {
+        credit(Number(position.size_sol) + dryPnlSol);
+      }
+      return res.changes;
+    })();
+    closed = done === 1;
+    if (closed) {
+      db.prepare(`
+        INSERT INTO dry_run_trades (position_id, mint, side, at_ms, price, mcap, size_sol, token_amount_est, reason, payload_json)
+        VALUES (?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?)
+      `).run(position.id, position.mint, now(), dryExitPrice, dryExitMcap, position.size_sol, position.token_amount_est, exitReason, json({ pnlPercent: dryPnlPercent, pnlSol: dryPnlSol, effectiveSlPercent, atrPercent, baseSlPercent: Number(position.sl_percent), slippage_pct: numSetting('dry_run_slippage_percent', 0) }));
+    }
     finalPnlPercent = dryPnlPercent;
     finalPnlSol = dryPnlSol;
-    closed = true;
   }
   return {
     ...position,

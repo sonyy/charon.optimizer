@@ -3,38 +3,72 @@ import { TELEGRAM_CHAT_ID, TELEGRAM_TOPIC_ID, DB_PATH } from '../config.js';
 import { generateDailyCard } from '../visuals/dailyCard.js';
 import { writeFileSync, unlinkSync } from 'fs';
 import Database from 'better-sqlite3';
+import { walletSummary } from '../db/wallet.js';
+import { setting } from '../db/settings.js';
+import { liveWalletBalanceLamports } from '../liveExecutor.js';
+import { lamToSol } from '../utils.js';
 
 export async function buildDailyReport() {
   const db = new Database(DB_PATH);
   try {
     const now = Date.now();
+    const tradingMode = setting('trading_mode', 'dry_run');
+    // 'confirm' mode also executes real swaps (human-gated live), so both count as real money.
+    const isRealMoney = tradingMode !== 'dry_run';
+
     // Start of today in Jakarta time (UTC+7): midnight WIB = UTC midnight - 7h
     const wibOffset = 7 * 60 * 60 * 1000;
     const nowWIB = now + wibOffset;
     const todayWIBStart = Math.floor(nowWIB / 86400000) * 86400000; // midnight WIB in UTC+7 frame
     const startWIBmidnight = todayWIBStart - wibOffset; // convert back to UTC ms
 
+    // Today's closes scoped to the mode's own rows (paper vs real money).
     const closed = db.prepare(`
       SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_sol, pnl_percent
       FROM dry_run_positions
       WHERE status = 'closed' AND closed_at_ms >= ?
+        AND COALESCE(execution_mode, 'dry_run') = ?
       ORDER BY closed_at_ms DESC
-    `).all(startWIBmidnight);
+    `).all(startWIBmidnight, isRealMoney ? 'live' : 'dry_run');
 
-    const allTime = db.prepare(`
-      SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_sol, pnl_percent
-      FROM dry_run_positions
-    `).all();
-    const allTimePnL = allTime.filter(p => p.status === 'closed').reduce((sum, p) => sum + (p.pnl_sol || 0), 0);
+    const wallet = walletSummary();
+
+    let allTimePnL;
+    let allTime;
+    let liveWalletBalance = null;
+    if (isRealMoney) {
+      allTime = db.prepare(`
+        SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_sol, pnl_percent
+        FROM dry_run_positions
+        WHERE COALESCE(execution_mode, 'dry_run') = 'live'
+        ORDER BY opened_at_ms ASC
+      `).all();
+      allTimePnL = allTime.filter(p => p.status === 'closed')
+        .reduce((sum, p) => sum + (p.pnl_sol || 0), 0);
+      try {
+        liveWalletBalance = lamToSol(await liveWalletBalanceLamports());
+      } catch (err) {
+        console.error('[dailyReport] live wallet balance unavailable:', err.message);
+        liveWalletBalance = null;
+      }
+    } else {
+      const epochMs = wallet.epochMs || now;
+      allTime = db.prepare(`
+        SELECT id, mint, symbol, status, opened_at_ms, closed_at_ms, pnl_sol, pnl_percent
+        FROM dry_run_positions
+        WHERE opened_at_ms >= ?
+      `).all(epochMs);
+      allTimePnL = wallet.pnl;
+    }
     const allTimeClosed = allTime.filter(p => p.status === 'closed');
     const allTimeOpen = allTime.filter(p => p.status === 'open');
     const allTimeWins = allTimeClosed.filter(p => (p.pnl_sol || 0) > 0).length;
     const allTimeLosses = allTimeClosed.filter(p => (p.pnl_sol || 0) <= 0).length;
 
-    // All-time PnL trajectory, last 24h: baseline = all-time PnL at 24h ago,
-    // then running sum over each close since (chartable series).
+    // pnlTrend baseline = 0; only epoch closes within the last 24h are accumulated.
+    // The series thus shows realized PnL since the epoch (0 baseline) over the window.
     const cutoff24h = now - 24 * 60 * 60 * 1000;
-    const pnlTrend = [{ ts: cutoff24h, sol: allTimeClosed.filter(p => (p.closed_at_ms || 0) < cutoff24h).reduce((s, p) => s + (p.pnl_sol || 0), 0) }];
+    const pnlTrend = [{ ts: cutoff24h, sol: 0 }];
     for (const p of allTimeClosed
       .filter(p => (p.closed_at_ms || 0) >= cutoff24h)
       .sort((a, b) => (a.closed_at_ms || 0) - (b.closed_at_ms || 0))) {
@@ -90,6 +124,11 @@ export async function buildDailyReport() {
       avgWin,
       avgLoss,
       riskReward,
+      tradingMode,
+      liveWalletBalance,
+      walletBalance: wallet.balance,
+      walletInitial: wallet.initial,
+      walletLocked: wallet.locked,
       positions: closed.map(p => ({
         pnlPercent: p.pnl_percent || 0,
         symbol: p.symbol || '',
@@ -123,7 +162,10 @@ function buildSparkline(series) {
 
 export function buildReportCaption(report) {
   const spark = buildSparkline(report.pnlTrend);
-  const delta24h = report.pnlTrend?.length >= 2 ? report.allTimePnL - report.pnlTrend[0].sol : 0;
+  const delta24h = report.pnlTrend?.length >= 2 ? report.pnlTrend[report.pnlTrend.length - 1].sol - report.pnlTrend[0].sol : 0;
+  const walletLine = (report.tradingMode && report.tradingMode !== 'dry_run')
+    ? `💰 Live Wallet: ${report.liveWalletBalance != null ? report.liveWalletBalance.toFixed(4) : 'N/A'} SOL`
+    : `💼 Virtual Wallet: ${report.walletInitial?.toFixed(4) ?? '1.0000'} SOL → ${report.walletBalance?.toFixed(4) ?? '0.0000'} SOL (pnl ${report.allTimePnL >= 0 ? '+' : ''}${report.allTimePnL.toFixed(4)} SOL)${report.walletLocked ? ` · locked ${report.walletLocked.toFixed(4)} SOL` : ''}${report.allTimeOpen ? ` · ${report.allTimeOpen} open` : ''}`;
   return [
     `\u{1F4CA} <b>Daily Report</b>`,
     '',
@@ -135,6 +177,7 @@ export function buildReportCaption(report) {
     report.bestTrade && report.worstTrade ? `RR: \u22481:${report.riskReward.toFixed(2)}` : '',
     '',
     `All-time: ${report.allTimePnL >= 0 ? '+' : ''}${report.allTimePnL.toFixed(4)} SOL (${report.allTimeTrades} total, ${report.allTimeOpen} open, ${report.allTimeClosed} closed, ${report.allTimeWins}W/${report.allTimeLosses}L)`,
+    walletLine,
     spark ? `24h trend: ${spark} (${delta24h >= 0 ? '+' : ''}${delta24h.toFixed(4)} SOL)` : '',
   ].filter(Boolean).join('\n');
 }
@@ -157,12 +200,16 @@ export async function sendDailyReport(chatId = TELEGRAM_CHAT_ID) {
   } catch (err) {
     console.error('[dailyReport] failed:', err.message);
     // fallback text
-    const report = await buildDailyReport().catch(() => ({ totalTrades: 0, pnlSol: 0, allTimePnL: 0, allTimeTrades: 0 }));
+    const report = await buildDailyReport().catch(() => ({ totalTrades: 0, pnlSol: 0, allTimePnL: 0, allTimeTrades: 0, allTimeOpen: 0, allTimeClosed: 0, allTimeWins: 0, allTimeLosses: 0, tradingMode: 'dry_run', liveWalletBalance: null, walletBalance: 0, walletInitial: 0, walletLocked: 0 }));
+    const fallbackWalletLine = (report.tradingMode && report.tradingMode !== 'dry_run')
+      ? `Live Wallet: ${report.liveWalletBalance != null ? report.liveWalletBalance.toFixed(4) : 'N/A'} SOL`
+      : `Virtual Wallet: ${report.walletInitial.toFixed(4)} → ${report.walletBalance.toFixed(4)} SOL (pnl ${report.allTimePnL >= 0 ? '+' : ''}${report.allTimePnL.toFixed(4)} SOL)`;
     const fallbackText = [
       `\u{1F4CA} <b>Daily Report (text fallback)</b>`,
       '',
       `Today: ${report.totalTrades} trades | PnL: ${report.pnlSol >= 0 ? '+' : ''}${report.pnlSol.toFixed(4)} SOL`,
       `All-time: ${report.allTimePnL >= 0 ? '+' : ''}${report.allTimePnL.toFixed(4)} SOL (${report.allTimeTrades} total, ${report.allTimeOpen} open, ${report.allTimeClosed} closed)`,
+      fallbackWalletLine,
     ].filter(Boolean).join('\n');
     try {
       await bot.sendMessage(chatId, fallbackText, {

@@ -22,6 +22,15 @@ export const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL || `https://mainnet.hel
 export const SOLANA_WS_URL = process.env.SOLANA_WS_URL || `wss://mainnet.helius-rpc.com/?api-key=${HELIUS_API_KEY}`;
 export const JUPITER_SWAP_BASE_URL = process.env.JUPITER_SWAP_BASE_URL || 'https://api.jup.ag/swap/v2';
 export const JUPITER_SLIPPAGE_BPS = Number(process.env.JUPITER_SLIPPAGE_BPS || 300);
+// direct = local sign + RPC broadcast, return after acceptance (~0.3-0.8s).
+// managed = Jupiter /execute submits and confirms server-side (~1.5-6s).
+export const JUPITER_EXEC_MODE = process.env.JUPITER_EXEC_MODE === 'managed' ? 'managed' : 'direct';
+export const JUPITER_ORDER_TIMEOUT_MS = Number(process.env.JUPITER_ORDER_TIMEOUT_MS || 5_000);
+export const JUPITER_PREWARM = process.env.JUPITER_PREWARM !== 'false';
+export const SOLANA_SEND_MAX_RETRIES = Number(process.env.SOLANA_SEND_MAX_RETRIES ?? 0);
+export const SOLANA_TX_WATCH_TIMEOUT_MS = Number(process.env.SOLANA_TX_WATCH_TIMEOUT_MS || 45_000);
+export const SOLANA_TX_RESEND_INTERVAL_MS = Number(process.env.SOLANA_TX_RESEND_INTERVAL_MS || 4_000);
+export const SOLANA_TX_MAX_RESENDS = Number(process.env.SOLANA_TX_MAX_RESENDS || 4);
 export const LIVE_MIN_SOL_RESERVE_LAMPORTS = Math.floor(Number(process.env.LIVE_MIN_SOL_RESERVE || 0.02) * 1_000_000_000);
 export const LLM_BASE_URL = process.env.LLM_BASE_URL || 'https://openrouter.ai/api/v1';
 export const LLM_API_KEY = process.env.LLM_API_KEY || '';

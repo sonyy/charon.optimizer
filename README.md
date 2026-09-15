@@ -83,3 +83,59 @@ Start with `TRADING_MODE=dry_run`. Watch it for a week. The dry-run numbers will
 ## Credit
 
 Original project: [yunus-0x/charon](https://github.com/yunus-0x/charon). If you're looking for the upstream version, that's the one. This fork is my personal trading setup, shared as-is.
+
+---
+
+## ▶️ Menyalakan Charon Lagi (Stop sementara → nyalakan)
+
+Charon sempat dimatikan sementara dari VPS karena SQLite-nya membengkak (204 MB saat dimatikan; file DB dihapus, jadi mulai fresh — DB baru dibuat otomatis saat boot pertama). Folder project ini **tidak dihapus**, tinggal dinyalakan kapan saja.
+
+### 1. Perbaiki path DB di skrip dashboard (sekali saja)
+
+Skrip webui masih menunjuk ke path lama (lokasi project sebelumnya), dan file ini harus diperbaiki **sebelum** webui dipakai (bukan dipakai oleh bot utama, jadi tidak mendesak):
+
+```bash
+sed -i 's|/home/ubuntu/projects/charon/charon.sqlite|/home/ubuntu/charon/charon.sqlite|' \
+  /home/ubuntu/charon/scripts/dashboard.py \
+  /home/ubuntu/charon/scripts/metrics_server.py
+```
+
+### 2. Nyalakan Charon (utama) via PM2
+
+```bash
+cd /home/ubuntu/charon
+pm2 start ecosystem.config.cjs    # nama process: charon
+pm2 save                          # wajib — simpan daftar utk auto-start
+```
+
+Cek: `pm2 logs charon --lines 30 --nostream` → harusnya boot normal, lalu buka Telegram `/menu`.
+
+### 3. Nyalakan Charon WebUI (dashboard HTML, port 8080)
+
+```bash
+cd /home/ubuntu/charon
+pm2 start scripts/dashboard.py --name charon-webui --interpreter python3
+pm2 save
+```
+
+Buka `http://<IP_VPS>:8080`. (Ganti port: `PORT=9090 pm2 start ...`.)
+
+### 4. Auto-start saat server restart (sekali saja pengaturan)
+
+PM2 startup systemd **sudah enabled** di VPS ini (`systemctl is-enabled pm2-ubuntu` = enabled). Yang perlu diingat:
+
+```bash
+pm2 save     # jalankan SETIAP habis start/stop process baru
+```
+
+`pm2 save` menyimpan daftar process aktif → setelah server reboot, `pm2 resurrect` (dijalankan otomatis oleh systemd) menyalakan ulang semua process yang tersimpan — termasuk charon dan charon-webui. Selama kamu selalu `pm2 save` setelah start, auto-start dijamin jalan.
+
+### 5. Matikan lagi (kalau mau stop lagi)
+
+```bash
+pm2 stop charon charon-webui
+# atau hapus permanen dari daftar (DB tidak dihapus):
+pm2 delete charon charon-webui && pm2 save
+```
+
+Perhatian: `pm2 delete` hanya menghapus dari daftar PM2 — file & SQLite tetap ada. Bila mau hemat disk saat idle, hapus `charon.sqlite*` manual di `/home/ubuntu/charon/` (DB dibikin ulang otomatis saat boot berikutnya).

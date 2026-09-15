@@ -110,7 +110,11 @@ export async function handleCallback(query) {
       await executeLiveBuy(row, decision, 'manual', [row], row.id);
       return;
     }
-    const positionId = await createDryRunPosition(row.id, candidate, decision, 'manual_buy');
+    const result = await createDryRunPosition(row.id, candidate, decision, 'manual_buy');
+    if (result.skipped) {
+      return bot.sendMessage(chatId, `⚠️ Skipped: insufficient virtual wallet balance (needs ${result.sizeSol} SOL).`);
+    }
+    const positionId = result.id;
     logDecisionEvent({
       batchId: 'manual',
       triggerCandidateId: row.id,
